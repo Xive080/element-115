@@ -16,6 +16,7 @@
 #include <gfx_d3d/r_ui3d.h>
 #include <gfx_d3d/rb_backend.h>
 #include <d3d9.h>
+#include <gfx_d3d/r_ui3d.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,6 +63,7 @@ const dvar_s *sv_cheats;
 const char *H18_DefaultMap(); void H18_ResolveBoot(int argc, char **argv); void H18_PlayLoadVideo();   // OLA M0: h18_maps.cpp (mapa de arranque y su carpeta de datos)
 static int g_loaded = 0;
 extern "C" void H15_MemPhase(const char *phase);   // OLA 15A: memguard.cpp (H15_MEMPROFILE)
+bool g_h24Ui3d = false;
 static void LoadFF(const char *path)
 {
     HANDLE h = h0_open(path); if (h == INVALID_HANDLE_VALUE) { fprintf(stderr, "no abre %s\n", path); exit(1); }
@@ -91,7 +93,12 @@ static void LoadFF(const char *path)
         extern XAssetEntry *g_copyInfo[]; extern unsigned int g_copyInfoCount;
         // Solo RAWFILE (los GSC): el resto de tipos sigue como antes en el harness (el override de otros tipos esta sin validar).
         unsigned n = 0;
-        for (unsigned i = 0; i < g_copyInfoCount; ++i) if (g_copyInfo[i]->asset.type == ASSET_TYPE_RAWFILE) { DB_LinkXAssetEntry(g_copyInfo[i], 1); ++n; }
+        extern bool H0_DB_ExistsAsDefault(XAssetType, const char *);
+        for (unsigned i = 0; i < g_copyInfoCount; ++i) {
+            const XAssetType t = g_copyInfo[i]->asset.type;
+            // XMODEL: solo si lo que hay registrado es el modelo por defecto de una referencia "," (Kino: zombie_theater_lobby_door_tearin, definido en la zona
+            // localizada que se carga despues de la del mapa); sin esto las hojas de las puertas quedaban como modelo vacio
+            if (t == ASSET_TYPE_RAWFILE || (t == ASSET_TYPE_XMODEL && H0_DB_ExistsAsDefault(t, DB_GetXAssetName(&g_copyInfo[i]->asset)))) { DB_LinkXAssetEntry(g_copyInfo[i], 1); ++n; } }
         if (n) fprintf(stderr, "[H5] %s: %u rawfiles duplicados enlazados con override (de %u duplicados)\n", zn.c_str(), n, g_copyInfoCount);
         g_copyInfoCount = 0;
     }
@@ -253,10 +260,19 @@ int main(int argc, char **argv)
     LoadFF((G + "english/en_code_post_gfx_mp.ff").c_str());
     LoadFF((G + "Common/code_post_gfx.ff").c_str());
     LoadFF((G + "english/en_code_post_gfx.ff").c_str());
+    // R_StoreDirect3DCaps no se ejecuta en este port: gfxMetrics queda a cero y Image_CreateCubeTexture_PC fuerza 1 solo nivel de mip en TODOS los
+    // cubemaps (sondas de reflejo 256x256 con 9 niveles en el .ff, cielos). Sin mips el reflejo sale siempre nitido (espejo) en vez de difuminarse
+    // segun el brillo del material. Como un D3D9 de PC (D3DPTEXTURECAPS_MIPCUBEMAP). H4_NOMIPCUBE=1 vuelve al comportamiento anterior.
+    if (!getenv("H4_NOMIPCUBE")) gfxMetrics.canMipCubemaps = true;
+    // Menu de PC (mapa frontend): los .menu con ui3dWindowId >= 0 se pintan a una textura (render target UI3D) que muestra la pantalla de la tele
+    // del escenario (RB_UI3D_RenderToTexture / RB_SetUI3DSamplerAndConstants, como Com_LoadFrontEnd: R_UI3D_OnetimeInit con el tamano de pantalla y la
+    // ventana 0 a pantalla completa). Solo en frontend: en los mapas de zombis no existe ese render target.
+    { const char *hm0 = getenv("H5_MAP"); extern bool g_h24Ui3d; g_h24Ui3d = hm0 && !strcmp(hm0, "frontend"); }
     // 3. recursos minimos + render targets
     R_AllocateMinimalResources();
     if (!R_CreateForInitOrReset()) { fprintf(stderr, "R_CreateForInitOrReset fallo\n"); return 1; }
     RB_SetInitialState(); R_InitGamma(); R_InitScene();
+    { extern bool g_h24Ui3d; if (g_h24Ui3d) { R_UI3D_OnetimeInit((unsigned short)W, (unsigned short)H, false, 1, false); R_UI3D_SetupTextureWindow(0, 0.0f, 0.0f, 1.0f, 1.0f); fprintf(stderr, "[H24] UI3D: render target %dx%d, ventana 0 a pantalla completa\n", W, H); } }
     fprintf(stderr, "[P3] estado inicial listo\n");
     // 4. sistemas: imagenes, materiales internos, fuentes
     R_InitSystems();
@@ -299,6 +315,8 @@ int main(int argc, char **argv)
 #endif
     }
     // 6. un marco 2D
+    // P5_ZONES=ruta1.ff,ruta2.ff: zonas extra (p.ej. frontend.ff y ui_mp.ff del Steam del usuario, con el menu principal de PC) para listar/volcar/pintar
+    if (const char *pz = getenv("P5_ZONES")) { std::string zl = pz; for (size_t p = 0; p < zl.size();) { size_t q = zl.find(',', p); if (q == std::string::npos) q = zl.size(); if (q > p) LoadFF(zl.substr(p, q - p).c_str()); p = q + 1; } }
     if (getenv("P5_DUMP")) { P5_DumpMenu(getenv("P5_DUMP")); return 0; }
     if (getenv("P5_LIST")) { P5_ListMenus(); if (!getenv("P5_MENU")) return 0; }
 #ifdef BO1_APP
@@ -354,5 +372,6 @@ static GfxUI3DStack g_ui3dStack;
 // RB_CheckTessOverflow no esta en la decompilacion (inline del exe): reconstruida desde sus XREF (vertexCount/indexCount)
 void RB_TessOverflow();
 void RB_CheckTessOverflow(int vc, int ic) { if (tess.vertexCount + vc > 5450 || tess.indexCount + ic > 1048576) RB_TessOverflow(); }
-GfxUI3DStack *R_GetUI3DStack() { return &g_ui3dStack; }
-int R_UI3DStack_Top(GfxUI3DStack *) { return -1; }
+GfxUI3DStack *R_GetUI3DStack_Real(); int R_UI3DStack_Top_Real(GfxUI3DStack *);   // zdec r_ui3d.cpp (H0_HARNESS las renombra)
+GfxUI3DStack *R_GetUI3DStack() { return g_h24Ui3d ? R_GetUI3DStack_Real() : &g_ui3dStack; }
+int R_UI3DStack_Top(GfxUI3DStack *st) { return g_h24Ui3d ? R_UI3DStack_Top_Real(st) : -1; }

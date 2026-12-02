@@ -11,10 +11,16 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <memory>
+#include <zlib.h>
 
 struct IwdEntry { int fd; uint64_t off; uint32_t size; };
 static std::unordered_map<std::string, IwdEntry> g_iwdIndex;
-struct OpenFile { IwdEntry e; uint64_t pos; bool used; const char *mem = nullptr; FILE *wf = nullptr; };
+// .iwd originales de Steam: entradas deflate (method 8). Se inflan enteras al abrirlas (solo FS_FOpenFileRead; los lectores por desplazamiento
+// de h5_audio solo ven las entradas sin comprimir).
+struct IwdDef { int fd; uint64_t off; uint32_t csz, usz; };
+static std::unordered_map<std::string, IwdDef> g_iwdDef;
+struct OpenFile { IwdEntry e; uint64_t pos; bool used; const char *mem = nullptr; FILE *wf = nullptr; std::shared_ptr<std::string> buf; };
 // H5: ficheros en memoria (GSC de prueba del harness); tienen prioridad sobre los .iwd
 static std::unordered_map<std::string, std::string> g_memFiles;
 void FS_H0_AddMemFile(const char *name, const char *data, size_t len) { std::string k = name; for (auto &c : k) { c = tolower((unsigned char)c); if (c == '\\') c = '/'; } g_memFiles[k] = std::string(data, len); }
@@ -37,9 +43,10 @@ static void IwdAdd(const std::string &path)
         uint16_t nl = *(uint16_t *)&cd[p + 28], el = *(uint16_t *)&cd[p + 30], cl = *(uint16_t *)&cd[p + 32]; uint32_t lho = *(uint32_t *)&cd[p + 42];
         std::string nm((char *)&cd[p + 46], nl); for (auto &c : nm) c = tolower((unsigned char)c);
         p += 46 + nl + el + cl;
-        if (method != 0 || csz != usz) continue;
+        if (!(method == 0 && csz == usz) && !(method == 8 && usz > 0)) continue;
         uint8_t lh[30]; pread(fd, lh, 30, lho);
         uint64_t data = lho + 30 + *(uint16_t *)&lh[26] + *(uint16_t *)&lh[28];
+        if (method == 8) { g_iwdDef[nm] = IwdDef{fd, data, csz, usz}; ++added; continue; }
         g_iwdIndex[nm] = IwdEntry{fd, data, usz}; ++added;
     }
 }
@@ -59,7 +66,25 @@ int FS_FOpenFileRead(const char *filename, int *file)
     std::string k = filename; for (auto &c : k) { c = tolower((unsigned char)c); if (c == '\\') c = '/'; }
     auto mf = g_memFiles.find(k);
     if (mf != g_memFiles.end()) { OpenFile o{IwdEntry{-1, 0, (uint32_t)mf->second.size()}, 0, true}; o.mem = mf->second.data(); g_open.push_back(o); *file = (int)g_open.size() - 1; return (int)mf->second.size(); }
-    auto it = g_iwdIndex.find(k); if (it == g_iwdIndex.end()) { *file = 0; return -1; }
+    auto it = g_iwdIndex.find(k);
+    if (it == g_iwdIndex.end()) {
+        auto df = g_iwdDef.find(k);
+        if (df == g_iwdDef.end()) {
+            // P5_IMGFALLBACK=1: una imagen que falta (p.ej. menu_mp_lobby_new, ausente del Steam del usuario) se sustituye por images/white.iwi
+            // para que las zonas del menu de PC carguen; se avisa en el log. Solo para pruebas de menus.
+            static const bool fb = getenv("P5_IMGFALLBACK") != nullptr;
+            if (fb && k.compare(0, 7, "images/") == 0 && k != "images/white.iwi") { fprintf(stderr, "[iwd] falta %s: se usa images/white.iwi\n", k.c_str()); return FS_FOpenFileRead("images/white.iwi", file); }
+            *file = 0; return -1;
+        }
+        const IwdDef &d = df->second; std::string comp(d.csz, 0), out(d.usz, 0);
+        if (pread(d.fd, &comp[0], d.csz, d.off) != (ssize_t)d.csz) { *file = 0; return -1; }
+        z_stream zs; memset(&zs, 0, sizeof zs); if (inflateInit2(&zs, -15) != Z_OK) { *file = 0; return -1; }
+        zs.next_in = (Bytef *)&comp[0]; zs.avail_in = d.csz; zs.next_out = (Bytef *)&out[0]; zs.avail_out = d.usz;
+        const int zr = inflate(&zs, Z_FINISH); inflateEnd(&zs);
+        if (zr != Z_STREAM_END || zs.total_out != d.usz) { *file = 0; return -1; }
+        OpenFile o{IwdEntry{-1, 0, d.usz}, 0, true}; o.buf = std::make_shared<std::string>(std::move(out)); o.mem = o.buf->data();
+        g_open.push_back(o); *file = (int)g_open.size() - 1; return (int)d.usz;
+    }
     g_open.push_back(OpenFile{it->second, 0, true}); *file = (int)g_open.size() - 1; return (int)it->second.size;
 }
 unsigned int FS_FOpenFileReadCurrentThread(const char *filename, int *file) { return (unsigned)FS_FOpenFileRead(filename, file); }
@@ -70,7 +95,7 @@ unsigned int FS_Read(unsigned char *buffer, unsigned int len, int h)
     if (f.mem) { memcpy(buffer, f.mem + f.pos, n); f.pos += n; return n; }
     ssize_t r = pread(f.e.fd, buffer, n, f.e.off + f.pos); if (r < 0) return 0; f.pos += r; return (unsigned)r;
 }
-void FS_FCloseFile(int h) { if (h > 0 && h < (int)g_open.size()) { if (g_open[h].wf) { fclose(g_open[h].wf); g_open[h].wf = nullptr; } g_open[h].used = false; } }
+void FS_FCloseFile(int h) { if (h > 0 && h < (int)g_open.size()) { if (g_open[h].wf) { fclose(g_open[h].wf); g_open[h].wf = nullptr; } g_open[h].used = false; g_open[h].buf.reset(); g_open[h].mem = nullptr; } }
 // OLA S (selftests): escritura de ficheros de texto (FS_FOpenTextFileWrite / FS_FOpenFileAppend / FS_Write de com_files.cpp). Antes eran
 // stubs que abortaban: DB_LogMissingAsset (db_registry.cpp) abre missingasset.csv cuando XAnimAllocInfoWithParent usa una animacion que
 // el fastfile del usuario no trae (parts por defecto); eso tiraba Kino y Moon con el piloto (se habia tomado por el pool XAnimInfo agotado).

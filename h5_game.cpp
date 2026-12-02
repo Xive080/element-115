@@ -306,11 +306,13 @@ static void H5G_PhysInitDvars()
 static int g_h5gFrame;
 
 extern "C" void H15_MemPhase(const char *phase);   // OLA 15A: memguard.cpp (H15_MEMPROFILE)
+int g_h5LenientActors = 0;   // actor_mp.cpp (zdec): mapa frontend sin animscripts humanos
 int H5G_Run()
 {
     extern const char *H18_Map(); const char *map = getenv("H5_MAP") ? getenv("H5_MAP") : H18_Map();   // OLA M0: lo resuelve h18_maps.cpp
     const int frames = getenv("H5_FRAMES") ? atoi(getenv("H5_FRAMES")) : 600;
     fprintf(stderr, "[H5G] arranque del servidor dedicado: %s, %d frames\n", map, frames);
+    g_h5LenientActors = !strcmp(map, "frontend");
     { extern int g_h0PrintAll; g_h0PrintAll = getenv("H5_GAME_VERBOSE") != 0; }
     atexit(H5G_ReportBuiltins);   // tambien si Com_Error termina el proceso
     Com_InitThreadData(0);      // Sys_Main/Com_Init: TLS del hilo principal (va, com_error, trazas de CM, args)
@@ -347,6 +349,7 @@ int H5G_Run()
     { void H5F_InstallHooks(); H5F_InstallHooks(); }   // H5f (h5_play.cpp): claves canonicas de level.round_number / zombie_total al final de la carga
     H15_MemPhase("carga_servidor");
     { void H18_LoadVideoRemote(bool); H18_LoadVideoRemote(true); }   // OLA F3b: sin render en el hilo principal: el video lo presenta su hilo (R_BeginRemoteScreenUpdate)
+    { void H21_ExportSavedName(); H21_ExportSavedName(); }   // el nombre elegido en el menu vale en todos los mapas
     SV_SpawnServer(0, (char *)map, 1, 0);
     { void H18_LoadVideoRemote(bool); H18_LoadVideoRemote(false); }
     fprintf(stderr, "[H5G] SV_SpawnServer hecho\n");

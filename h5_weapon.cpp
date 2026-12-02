@@ -172,7 +172,7 @@ int g_h5eUseUntil, g_h5eFireUntil; bool g_h5eShotReq;
 int g_h5eBtnUntil[16];   // OLA E2b: jump/melee/frag MS del guion -> bit del usercmd (10 salto, 2 cuchillo, 14 granada)
 namespace {
 struct TimedAct { int t; std::string a; bool done; };
-std::vector<TimedAct> s_timed; bool s_timedInit;
+std::vector<TimedAct> s_timed; bool s_timedInit; bool s_ctlDone;
 // OLA F1: suelo bajo (X,Y) entre Z+160 y Z-240 para la capsula del jugador, probando el punto y anillos de 24/48 u (false = no hay)
 bool H5E_FloorNear(const float *p, int self, float *out)
 {
@@ -235,8 +235,46 @@ void H5E_DisparaFrame(gentity_s *pl)
     static int lastEnt = -1; if (best->s.number != lastEnt) { lastEnt = best->s.number;
         fprintf(stderr, "[H5E] t=%d guion: dispara al actor %d (salud %d) en (%.0f,%.0f,%.0f)\n", level.time, best->s.number, best->health, tg[0], tg[1], tg[2]); }
 }
+// ---- CANAL DE CONTROL EN VIVO (Element 115, e115ctl / MCP): H5_CTL=<carpeta>. Cada pocos frames se leen las lineas NUEVAS de <carpeta>/cmd.txt y
+// cada una se ejecuta como una accion de H5_TIMED (dvar, tp, tpl, tpsee, use, fire, shot, usetn, weap, municion...) en el momento. Ademas:
+//   ping | status | look YAW [PITCH] | quit
+// Cada linea escribe "[H5CTL] > <linea>" y, al terminar el frame, "[H5CTL] listo" (el cliente espera ese marcador en el log). Mismo canal en
+// el Fold: adb shell "echo 'tp ...' >> <carpeta>/cmd.txt". Sin H5_CTL no hace nada.
+static void H5E_CtlLine(const std::string &line, std::vector<TimedAct> &out)
+{
+    gentity_s *pl = &g_entities[0];
+    char cmd[32] = ""; sscanf(line.c_str(), "%31s", cmd);
+    fprintf(stderr, "[H5CTL] > %s\n", line.c_str());
+    if (!strcmp(cmd, "ping")) fprintf(stderr, "[H5CTL] pong t=%d\n", level.time);
+    else if (!strcmp(cmd, "quit")) { fprintf(stderr, "[H5CTL] quit\n[H5CTL] listo\n"); fflush(stderr); exit(0); }
+    else if (!strcmp(cmd, "status")) {
+        if (pl->r.inuse && pl->client) { const playerState_s *ps = &pl->client->ps; int act = 0; if (level.actors) for (int i = 0; i < level.num_entities; ++i) if (g_entities[i].r.inuse && g_entities[i].actor) ++act;
+            fprintf(stderr, "[H5CTL] status t=%d map=%s pos=(%.0f,%.0f,%.0f) ang=(%.1f,%.1f) salud=%d actores=%d entidades=%d\n", level.time, getenv("H5_MAP") ? getenv("H5_MAP") : "?",
+                    ps->origin[0], ps->origin[1], ps->origin[2], ps->viewangles[1], ps->viewangles[0], pl->health, act, level.num_entities); }
+        else fprintf(stderr, "[H5CTL] status t=%d sin jugador\n", level.time);
+    }
+    else if (!strcmp(cmd, "look")) {
+        float a[3] = { 0, 0, 0 }; const int n = sscanf(line.c_str(), "%*s %f %f", &a[1], &a[0]);
+        if (n >= 1 && pl->r.inuse && pl->client) { if (n < 2) a[0] = pl->client->ps.viewangles[0]; SetClientViewAngle(pl, a); g_h5eViewResync = true; fprintf(stderr, "[H5CTL] look yaw=%.1f pitch=%.1f\n", a[1], a[0]); }
+        else fprintf(stderr, "[H5CTL] look: uso 'look YAW [PITCH]'\n");
+    }
+    else out.push_back({ level.time, line, false });
+}
+static bool H5E_CtlPoll(std::vector<TimedAct> &out)
+{
+    static const char *dir = getenv("H5_CTL"); if (!dir || !*dir) return false;
+    static long off = 0; static int tick = 0; if (++tick % 3) return false;
+    const std::string path = std::string(dir) + "/cmd.txt"; FILE *f = fopen(path.c_str(), "rb"); if (!f) return false;
+    fseek(f, 0, SEEK_END); const long sz = ftell(f); bool any = false;
+    if (sz > off) { std::string buf((size_t)(sz - off), 0); fseek(f, off, SEEK_SET); const size_t n = fread(&buf[0], 1, buf.size(), f); buf.resize(n);
+        const size_t nl = buf.rfind('\n'); if (nl != std::string::npos) { off += (long)nl + 1; buf.resize(nl);
+            size_t p0 = 0; while (p0 <= buf.size()) { size_t p1 = buf.find('\n', p0); if (p1 == std::string::npos) p1 = buf.size(); std::string l = buf.substr(p0, p1 - p0); p0 = p1 + 1;
+                while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back(); if (!l.empty()) { H5E_CtlLine(l, out); any = true; } } } }
+    fclose(f); return any;
+}
 void H5E_Timed()
 {
+    { std::vector<TimedAct> add; if (H5E_CtlPoll(add)) { for (auto &a : add) s_timed.push_back(a); s_ctlDone = true; } }
     H5E_AcudeFrame(&g_entities[0]);
     H5E_DisparaFrame(&g_entities[0]);
     if (!s_timedInit) {
@@ -385,6 +423,7 @@ void H5E_Timed()
             fprintf(stderr, "[H5E] guion: usetn %s -> %s\n", tn, best ? "notify trigger" : "NO hay entidad con ese targetname"); }
         fprintf(stderr, "[H5E] t=%d guion: %s\n", level.time, ta.a.c_str());
     }
+    if (s_ctlDone) { s_ctlDone = false; fprintf(stderr, "[H5CTL] listo\n"); fflush(stderr); }
 }
 }
 

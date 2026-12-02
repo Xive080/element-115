@@ -68,6 +68,12 @@ extern float g_h10Dpi;
 extern void (*g_h10RestartApp)();
 
 void (*g_h21PollEvents)() = nullptr;   // OLA U2: la app Android (eventos del looper en cada frame del menu)
+void H10_Draw(int W, int H);
+bool H10_Open(const char *menu);
+void H10_Pointer(float px, float py);
+void H10_Key(int key, bool down);
+void H10_Touch(int phase, float fx, float fy);
+// H24: menu principal de PC (h10_settings.cpp)
 bool g_h21Running = false;             // OLA U2: el menu esta en pantalla (la app le manda los toques y teclas)
 namespace {
 bool CoopAvailable()
@@ -829,8 +835,51 @@ void Init(int W, int H)
 #endif
 }
 
+// ---------------------------------------------------------------- menu principal de PC (H24_PCMENU=1)
+// Los .menu ORIGINALES del juego (frontend.ff y ui_mp.ff del Steam del usuario: main_text, main_sp, lobby...) con la UI del motor
+// (Menu_PaintAll via h10_settings: H10_Draw / H10_Open / H10_Pointer / H10_Key). Sin datos propios en el repo: las zonas salen de la
+// carpeta de datos del usuario (<base>/zone/Common/frontend.ff, ui_mp.ff) o de H24_ZONES=ruta1.ff,ruta2.ff. H24_MENU = menu inicial (main_text).
+#ifdef H0_MACWIN
+void PcMacEv(int kind, float fx, float fy, int key)
+{
+    switch (kind) {
+    case 0: H10_Pointer(fx * s_W, fy * s_H); break;
+    case 1: H10_Touch(0, fx, fy); break;
+    case 2: H10_Touch(2, fx, fy); break;
+    case 4: H10_Key(key, true); break;
+    case 5: H10_Key(key, false); break;
+    default: break;
+    }
+}
+#endif
+int PcMenuRun(int W, int H)
+{
+    s_W = W; s_H = H;
+    const char *zl = getenv("H24_ZONES"); std::string z = zl ? zl : "";
+    if (z.empty()) { const char *b = getenv("P3_GAMEDATA"); std::string base = b ? b : "../../gamedata"; z = base + "/zone/Common/frontend.ff," + base + "/zone/Common/ui_mp.ff"; }
+    for (size_t p = 0; p < z.size();) { size_t q = z.find(',', p); if (q == std::string::npos) q = z.size(); if (q > p) { std::string f = z.substr(p, q - p); if (access(f.c_str(), R_OK) == 0) H0_LoadZoneFile(f.c_str()); else fprintf(stderr, "[H24] no existe %s\n", f.c_str()); } p = q + 1; }
+    const char *first = getenv("H24_MENU"); if (!first || !*first) first = "main_text";
+    fprintf(stderr, "[H24] menu principal de PC (%dx%d): %s\n", W, H, first);
+#ifdef H0_MACWIN
+    if (getenv("P4_WINDOW")) H10_MacInputInstall(PcMacEv);
+#endif
+    g_h21Running = true;
+    bool opened = false;
+    for (int frame = 1; !s_quit; ++frame) {
+        if (g_h21PollEvents) g_h21PollEvents();
+        rgp.needSortMaterials = 0;
+        R_BeginFrame(); R_BeginSharedCmdList(); R_AddCmdProjectionSet2D();
+        H10_Draw(W, H);
+        if (!opened) { opened = H10_Open(first); }   // H10_Draw prepara la UI en el primer cuadro; luego se abre el menu
+        R_EndFrame(); R_IssueRenderCommands(3u);
+    }
+    g_h21Running = false;
+    return 0;
+}
+
 int H21_Run(int W, int H)
 {
+    if (getenv("H24_PCMENU") && atoi(getenv("H24_PCMENU"))) return PcMenuRun(W, H);
     if (!getenv("H21_MENU") || !atoi(getenv("H21_MENU"))) return -1;
     fprintf(stderr, "[H21] OLA U1: menu principal (%dx%d)\n", W, H);
     Init(W, H);
@@ -860,6 +909,9 @@ bool H21_EditingName() { return s_editName; }   // OLA U2: la app muestra/oculta
 // contenido entero del campo cada vez que cambia (H21_SetName: mismos caracteres validos y tope de 16 que al teclear; vacio se queda vacio
 // hasta terminar, que vuelve a "Player" como con la tecla).
 const char *H21_Name() { return s_name.c_str(); }
+// El nombre del jugador vale en TODOS los mapas, se entre por el menu o directo con un mapa (jugar_mac.sh <mapa>, relanzados, pruebas): si el proceso no trae
+// H11_NAME, se toma el guardado en players/bo1_menu.txt (SV_AddTestClient usa H11_NAME para el jugador local).
+void H21_ExportSavedName() { if (getenv("H11_NAME") && *getenv("H11_NAME")) return; LoadPrefs(); setenv("H11_NAME", s_name.c_str(), 1); fprintf(stderr, "[H21] nombre del jugador '%s' (guardado)\n", s_name.c_str()); }
 int H21_NameMax() { return 16; }
 void H21_SetName(const char *t) { if (!s_editName || !t) return; std::string n; for (; *t && n.size() < 16; ++t) if (NameChar((unsigned char)*t)) n += *t; s_name = n; s_nameFresh = false; }
 int (*g_h21Frontend)(int W, int H) = H21_Run;   // main2.cpp (puntero de datos: a cero si esta TU no esta)

@@ -729,7 +729,7 @@ int H5P_Run(int maxFrames, bool view)
             const bool shaken = H5FX_ShakeCamera && H5FX_ShakeCamera(camOrg, shakeAng, g_h5wViewTime);
             if (shaken) { memcpy(g_h5wViewAng, shakeAng, 12); H4_SetCam(camOrg, shakeAng); }
             g_h5vSkinMs = g_h5vDrawMs = 0;
-            const double r0 = NowMs(); H4_Frame(); const double r1 = NowMs();
+            const double r0 = NowMs(); H4_Frame(); const double r1 = NowMs(); { extern void H4_FlashWatch(int); H4_FlashWatch(level.time); }   // detector de destellos (H5_FLASHWATCH)
             if (shaken) H4_SetCam(camOrg, camAng);
             if (g_h5vActors > 0) { skinSum += g_h5vSkinMs; drawSum += g_h5vDrawMs; frameSum += r1 - r0; svSum += s1 - s0; ++nMeasured; if (g_h5vSkinMs > skinMax) skinMax = g_h5vSkinMs; if (g_h5vActors > maxActors) maxActors = g_h5vActors; }
             { extern bool g_h5eShotReq; if (g_h5eShotReq) { g_h5eShotReq = false; s_fShotNow = true; } }   // OLA M1: H5_TIMED shot

@@ -113,6 +113,7 @@ if [ -n "$H5G" ]; then
   if [ -n "$H5FX" ]; then   # OLA 6c: efectos ORIGINALES (EffectsCore sin el cargador/conversor de ficheros sueltos ni el perfilador) + codemesh
     for f in $Z/src/EffectsCore/*.cpp; do case " fx_convert fx_load_obj fx_profile " in *" $(basename $f .cpp) "*) ;; *) srcs="$srcs $f";; esac; done
     srcs="$srcs $Z/src/gfx_d3d/r_drawsurf.cpp $Z/src/gfx_d3d/r_meshdata.cpp $Z/src/gfx_d3d/r_sprite.cpp $Z/src/gfx_d3d/r_pretess.cpp $Z/src/gfx_d3d/r_material_consts.cpp $H/harness2/h5_fx.cpp"
+    srcs="$srcs $Z/src/gfx_d3d/r_ui3d.cpp"   # menu de PC (frontend): ventanas UI3D (R_UI3D_*) y RB_UI3D_RenderToTexture ORIGINALES; pantallas de tele con el menu
     srcs="$srcs $Z/src/gfx_d3d/r_marks.cpp"   # OLA 7d: marcas y decals ORIGINALES (R_MarkFragments_*, R_BoxSurfaces); en ejecucion H7D_MARKS=0 las quita
     srcs="$srcs $Z/src/gfx_d3d/r_draw_method.cpp $Z/src/gfx_d3d/r_char_tech_util.cpp"   # OLA 7d: R_SetDefaultLitTechTypes/R_UpdateDrawMethod (tecnica de luz de marcas y decals) y TechLit_NeedsCharredTech
     mkdir -p $O/gen; python3 -I $H/harness2/h5_extract.py --noinc $Z/src/EffectsCore/fx_load_obj.cpp "const FxEffectDef *__cdecl FX_Register(char *name)||const FxEffectDef *__cdecl FX_Register_FastFile(const char *name)" $O/gen/h5_fx_reg.inc || exit 1

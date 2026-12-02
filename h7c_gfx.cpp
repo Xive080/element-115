@@ -30,8 +30,10 @@ static void ListAsset(XAssetHeader h, void *pat)
     const char *nm = h.material ? h.material->info.name.get() : nullptr;   // Material y MenuDef empiezan por el nombre (puntero de zona)
     if (nm && strstr(nm, (const char *)pat)) fprintf(stderr, "[H7C] asset '%s'\n", nm);
 }
+void H4_FixTearinDoors(GfxWorld *w);
 void H7C_Diag(GfxWorld *w)
 {
+    H4_FixTearinDoors(w);
     if (const char *p = getenv("H7C_LISTMAT")) DB_EnumXAssets_FastFile(ASSET_TYPE_MATERIAL, ListAsset, (void *)p, false);
     if (!getenv("H7C_DIAG") || !w) return;
     std::map<std::string, int> cnt; std::map<std::string, std::string> info;

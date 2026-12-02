@@ -25,6 +25,9 @@
 #include <gfx_d3d/r_reflection_probe.h>
 #include <gfx_d3d/r_image.h>
 #include <gfx_d3d/r_image_load_common.h>
+#include <gfx_d3d/r_image_load_obj.h>
+#include <gfx_d3d/r_ui3d.h>
+#include <gfx_d3d/rb_backend.h>
 #include <gfx_d3d/r_dvars.h>
 #include <d3d9.h>
 #include <stdlib.h>
@@ -39,6 +42,8 @@
 #include <algorithm>
 #include <string>
 
+extern bool g_h24Ui3d;   // main2.cpp: menu de PC sobre frontend (render target UI3D activo)
+static GfxUI3DBackend g_h24UB;
 static GfxWorld *g_found;
 static void EnumWorld(XAssetHeader h, void *) { if (!g_found) g_found = h.gfxWorld; }
 
@@ -195,10 +200,40 @@ unsigned char (*g_h4WorldPrimaryTech)(unsigned char primaryLightIndex);   // h5_
 // OLA 9 (h9_shadow.cpp): vista del frame y luces primarias de los lotes visibles en el ultimo culling (como scene.shadowableLightIsUsed)
 const GfxViewParms *H4_ViewParms() { return &g_vp; }
 void H4_LightsUsed(unsigned char *used, unsigned n) { memset(used, 0, n); for (size_t b = 0; b < g_batches.size(); ++b) if (g_batches[b].prim < n && !g_prim[b].empty() && g_prim[b][0]) used[g_batches[b].prim] = 1; }
+// Aviso (una vez por material) de un material con techset '2d' dibujado en 3D: sale como poligonos enormes de color liso
+// (el shader 2D toma la posicion como coordenadas de pantalla). Es la causa de los destellos azules de Kino.
+// Devuelve true si el material es 2d (material que falta en los datos): quien llama NO debe dibujarlo.
+bool H4_Warn2D(Material *m, const char *donde)
+{
+    if (!m) return false;
+    static std::map<Material *, int> seen2d; auto it = seen2d.find(m); if (it != seen2d.end()) return it->second != 0;
+    const MaterialTechniqueSet *ts = Material_GetTechniqueSet(m); const bool is2d = ts && ts->name.get() && !strcmp(ts->name.get(), "2d");
+    seen2d[m] = is2d;
+    if (is2d) fprintf(stderr, "[H4] material 2d en el mundo (%s) omitido: '%s'\n", donde, m->info.name.get());
+    return is2d;
+}
+static Material *H4_MakeFromIwi(const char *donor, const char *image, const char *newName);
+// Material de MUNDO que falta en los datos y cuya imagen si esta en los .iwd (Kino: wc/decal_flag_nazi_theater, la bandera del vestibulo):
+// copia de un decal del mundo ya cargado con la imagen de color del .iwi. Sin imagen o donante, queda el comportamiento anterior (se omite).
+static Material *H4_FixWorldMaterial(Material *m)
+{
+    static std::map<Material *, Material *> s_fix;
+    auto it = s_fix.find(m); if (it != s_fix.end()) return it->second;
+    Material *r = m;
+    if (m && m->info.name.get() && !strcmp(m->info.name.get(), "wc/decal_flag_nazi_theater")) {
+        const MaterialTechniqueSet *ts = Material_GetTechniqueSet(m);
+        if (ts && ts->name.get() && !strcmp(ts->name.get(), "2d")) {
+            Material *f = H4_MakeFromIwi("wc/decal_burntstain_02", "~-gdecal_flag_nazi_theater_c", "h4_decal_flag_nazi_theater");
+            if (f) r = f;
+        }
+    }
+    s_fix[m] = r; return r;
+}
 static void DrawBatch(size_t b, unsigned char techType)
 {
     GfxCmdBufContext ctx = gfxCmdBufContext;
-    Material *m = g_batches[b].m;
+    Material *m = H4_FixWorldMaterial(g_batches[b].m);
+    if (H4_Warn2D(m, "mundo")) { ++g_skipped; return; }
     const bool litFamily = techType == 10;
     if (litFamily && g_batches[b].prim && g_h4WorldPrimaryTech) {   // R_GetTechType + R_SetShadowableLight (sin mapa de sombras)
         const unsigned char t = g_h4WorldPrimaryTech(g_batches[b].prim);
@@ -238,6 +273,7 @@ static void DrawBatch(size_t b, unsigned char techType)
 // OLA 7c: lista de superficies BSP con colocacion de entidad (brushmodels: como R_TessBModel -> R_ChangeObjectPlacementRemote)
 void H4_DrawSurfsPlaced(Material *m, const unsigned short *surfs, int n, unsigned char prim, const GfxScaledPlacement *pl, unsigned char techType)
 {
+    if (H4_Warn2D(m, "colocado")) { ++g_skipped; return; }
     static std::vector<unsigned> pk; static std::vector<unsigned short> v; v.assign(surfs, surfs + n); PackPrim(pk, v);
     GfxCmdBufContext ctx = gfxCmdBufContext;
     const bool litFamily = techType == 10;
@@ -287,6 +323,67 @@ void (*g_h4ModelProbe)(GfxCmdBufContext, const XSurface *, const GfxPackedVertex
 // uniforme de los zombis (mc/mtl_c_ger_honorguard_zombie_*: ninguna zona de los datos los trae, tampoco la common_zombie nueva).
 // Se usan los materiales ORIGINALES del mismo uniforme que si estan (los de los trozos de desmembramiento char_ger_honorgd_body1_g_*,
 // mismo personaje): tabla de sustitutos por nombre. Sin sustituto, la superficie no se dibuja (nunca el '2d' en 3D).
+int FS_FOpenFileRead(const char *filename, int *file);   // iwd.cpp
+void FS_FCloseFile(int h);
+void Z_VirtualFree(void *ptr, int type);
+// Material que falta en los datos pero cuya IMAGEN si esta en los .iwd del usuario (Kino: mc/zombie_logo -> images/zombie_logo_c.iwi):
+// copia del material donante (ya cargado, con techset 3D) con la imagen de color cambiada por la leida del .iwi en ejecucion
+// (Image_LoadToBuffer + Image_LoadFromData, como h21_menu.cpp). Nada de datos del juego en git.
+// Kino: las hojas de puerta "zombie_theater_lobby_door_tearin(_white)" no estan definidas en ninguna zona (el .ff solo las referencia): quedan como modelo
+// por defecto (no se dibuja nada) y las puertas del vestibulo se ven sin hoja. Se sustituyen por un modelo de puerta que si esta en los datos
+// (p_int_blue_door) con la textura de la puerta de Kino (theater_door_main_c, que si esta en los .iwd).
+void H4_FixTearinDoors(GfxWorld *w)
+{
+    if (!w) return;
+    // 1) el modelo ORIGINAL: esta definido en la zona localizada (en_zombie_theater.ff), que se carga DESPUES de zombie_theater.ff; las instancias
+    //    estaticas quedaron apuntando al modelo por defecto que se creo al resolver la referencia "," antes de cargarla.
+    int real = 0, total = 0;
+    for (unsigned i = 0; i < w->dpvs.smodelCount; ++i) { GfxStaticModelDrawInst *si = &w->dpvs.smodelDrawInsts[i]; XModel *xm = si->model.get();
+        if (!xm || !strstr(xm->name.get(), "zombie_theater_lobby_door_tearin")) continue; ++total;
+        XModel *r = DB_FindXAssetHeader(ASSET_TYPE_XMODEL, (char *)xm->name.get(), 1, -1).model;
+        Material *m0 = r && r->numsurfs > 0 ? r->materialHandles.get()[0].get() : nullptr;   // el registro se reemplaza EN SITIO (main2.cpp): ya es el original si no es el modelo por defecto
+        if (m0 && m0->info.name.get() && strcmp(m0->info.name.get(), "mc/gfx_missing_fx")) { si->model = r; ++real; } }
+    fprintf(stderr, "[H4] puertas tearin: %d de %d instancias con el modelo original\n", real, total);
+    if (real == total) return;
+    XModel *donor = DB_FindXAssetHeader(ASSET_TYPE_XMODEL, (char *)"p_int_blue_door", 1, -1).model;
+    if (!donor || donor->numsurfs <= 0) { fprintf(stderr, "[H4] puertas tearin: no hay modelo donante\n"); return; }
+    Material *dm = donor->materialHandles.get()[0].get();
+    Material *tex = dm ? H4_MakeFromIwi(dm->info.name.get(), "~-gtheater_door_main_c", "h4_theater_door") : nullptr;
+    if (!tex) { fprintf(stderr, "[H4] puertas tearin: no se pudo crear el material\n"); return; }
+    XModel *nm = (XModel *)Ptr32_ArenaAlloc(sizeof(XModel), 16); memcpy(nm, donor, sizeof(XModel));
+    auto *mh = (decltype(donor->materialHandles.get()))Ptr32_ArenaAlloc(sizeof(*donor->materialHandles.get()) * donor->numsurfs, 8);
+    for (int k = 0; k < donor->numsurfs; ++k) mh[k] = tex;
+    nm->materialHandles = mh;
+    int n = 0;
+    for (unsigned i = 0; i < w->dpvs.smodelCount; ++i) { GfxStaticModelDrawInst *si = &w->dpvs.smodelDrawInsts[i]; XModel *xm = si->model.get();
+        if (xm && strstr(xm->name.get(), "zombie_theater_lobby_door_tearin")) { si->model = nm; ++n; } }
+    fprintf(stderr, "[H4] puertas tearin: %d instancias con '%s' + theater_door_main\n", n, donor->name.get());
+}
+static Material *H4_MakeFromIwi(const char *donor, const char *image, const char *newName)
+{
+    Material *d = DB_FindXAssetHeader(ASSET_TYPE_MATERIAL, (char *)donor, 1, -1).material;
+    const MaterialTechniqueSet *ds = d ? Material_GetTechniqueSet(d) : nullptr;
+    if (!d || !ds || !strcmp(ds->name.get(), "2d") || !d->textureTable || !d->textureCount) return nullptr;
+    char path[96]; snprintf(path, sizeof path, "images/%s.iwi", image);
+    int fh = 0; if (FS_FOpenFileRead(path, &fh) < 0) { fprintf(stderr, "[H4] imagen %s: no esta en los .iwd del usuario\n", image); return nullptr; }
+    FS_FCloseFile(fh);
+    unsigned ci = 0; for (unsigned i = 0; i < d->textureCount; ++i) { const GfxImage *im = d->textureTable.get()[i].u.image.get(); if (im && im->name.get() && strstr(im->name.get(), "_c")) { ci = i; break; } }
+    const GfxImage *tim = d->textureTable.get()[ci].u.image.get();
+    GfxImage *img = (GfxImage *)Ptr32_ArenaAlloc(sizeof(GfxImage), 8);
+    if (tim) { img->semantic = tim->semantic; img->track = tim->track; }
+    img->name = Ptr32_ArenaStrdup(image); img->category = 3; img->mapType = 3; img->noPicmip = 1; memset(&img->picmip, 0, sizeof img->picmip); img->delayLoadPixels = 0;
+    unsigned char *buf = nullptr; int size = 0;
+    if (!Image_LoadToBuffer(img, true, &buf, &size) || !buf) { fprintf(stderr, "[H4] imagen %s: no se pudo leer\n", image); return nullptr; }
+    Image_LoadFromData(img, (GfxImageFileHeader *)buf, buf + sizeof(GfxImageFileHeader));
+    Z_VirtualFree(buf, 20);
+    if (!img->texture.basemap) { fprintf(stderr, "[H4] imagen %s: el motor no la creo\n", image); return nullptr; }
+    Material *m = (Material *)Ptr32_ArenaAlloc(sizeof(Material), 8); memcpy(m, d, sizeof(Material));
+    MaterialTextureDef *t = (MaterialTextureDef *)Ptr32_ArenaAlloc(sizeof(MaterialTextureDef) * d->textureCount, 4);
+    memcpy(t, d->textureTable.get(), sizeof(MaterialTextureDef) * d->textureCount);
+    t[ci].u.image = img; m->textureTable = t; m->info.name = Ptr32_ArenaStrdup(newName);
+    fprintf(stderr, "[H4] material '%s' creado desde %s (%ux%u) con donante '%s'\n", newName, path, img->width, img->height, donor);
+    return m;
+}
 static Material *H4_FixModelMaterial(Material *m)
 {
     static std::map<Material *, Material *> s_fix;
@@ -299,9 +396,12 @@ static Material *H4_FixModelMaterial(Material *m)
             { "mc/mtl_c_ger_honorguard_zombie_linen", "mc/mtl_char_ger_honorguard_body1_1" },
             { "mc/mtl_c_ger_honorguard_zombie_lthr", "mc/mtl_char_ger_honorguard_lthr1_1" },
             { "mc/mtl_c_ger_honorguard_zombie_metal", "mc/mtl_char_ger_honorguard_lthr1_1" },
+            // Teleportador de Kino: la variante _2 solo existe como referencia de nombre en el zone; el material base del mismo modelo si esta.
+            { "mc/mtl_zombie_teleporter_2", "mc/mtl_zombie_teleporter" },
         };
         r = nullptr; const char *to = nullptr;
-        for (const auto &e : kSubst) if (!strcmp(m->info.name.get(), e.from)) { to = e.to; break; }
+        if (!strcmp(m->info.name.get(), "mc/zombie_logo")) r = H4_MakeFromIwi("mc/mtl_zombie_teleporter", "zombie_logo_c", "h4_zombie_logo");
+        else for (const auto &e : kSubst) if (!strcmp(m->info.name.get(), e.from)) { to = e.to; break; }
         if (to) { Material *c = DB_FindXAssetHeader(ASSET_TYPE_MATERIAL, (char *)to, 1, -1).material; const MaterialTechniqueSet *cs = c ? Material_GetTechniqueSet(c) : nullptr; if (cs && strcmp(cs->name.get(), "2d")) r = c; }
         fprintf(stderr, "[H4] material de modelo que falta en los datos: '%s' -> %s\n", m->info.name.get(), r ? r->info.name.get() : "(no se dibuja)");
     }
@@ -392,7 +492,12 @@ static void InitInput(GfxWorld *w)
     R_SetInputCodeConstant(&g_in, CONST_SRC_CODE_MATERIAL_COLOR, 1, 1, 1, 1);
     R_SetInputCodeConstant(&g_in, CONST_SRC_CODE_COLOR_TINT_BASE, 1, 1, 1, 1);
     R_SetInputCodeConstant(&g_in, CONST_SRC_CODE_SKY_COLOR_MULTIPLIER, 1, 1, 1, 1);
-    float expo = getenv("H4_EXPO") ? (float)atof(getenv("H4_EXPO")) : 0.0625f;
+    // La exposicion del sol del mapa (worldspawn "exposure": Pentagon 0.5, Kino 1.234, Asylum 3, Coast 0.45) escala el HDR del mundo.
+    // 0.0625 era el valor ajustado a mano para Pentagon (0.5): factor 1/8. Antes todos los mapas usaban 0.0625 y Kino/Asylum salian muy oscuros.
+    float expo = 0.0625f;
+    if (w) { const float se = w->sunParse.sunSettings[0].exposure; if (se > 0.05f && se < 20.0f) expo = se * 0.125f;
+             fprintf(stderr, "[H4] exposicion del sol %.3f -> HDR %.4f\n", se, expo); }
+    if (getenv("H4_EXPO")) expo = (float)atof(getenv("H4_EXPO"));
     R_SetInputCodeConstant(&g_in, CONST_SRC_CODE_HDRCONTROL_0, expo, 0, 0, 0);
     R_SetInputCodeConstant(&g_in, CONST_SRC_CODE_HDRCONTROL_1, 1, 0, 0, 0);
     R_SetInputCodeConstant(&g_in, 0xC2, 1, 1, 1, 1); R_SetInputCodeConstant(&g_in, 0xC3, 1, 1, 1, 1);
@@ -465,6 +570,16 @@ static void RenderFrame(GfxWorld *w, const Cam &cam, int W, int H, float fovX, u
         if (!s->input.codeImages[TEXTURE_SRC_CODE_FLOATZ]) {
             const GfxImage *fz = gfxRenderTargets[R_RENDERTARGET_FLOAT_Z].image ? (const GfxImage *)gfxRenderTargets[R_RENDERTARGET_FLOAT_Z].image : rgp.whiteImage;
             if (fz) { s->input.codeImages[TEXTURE_SRC_CODE_FLOATZ] = fz; if (!s->input.codeImageSamplerStates[TEXTURE_SRC_CODE_FLOATZ]) s->input.codeImageSamplerStates[TEXTURE_SRC_CODE_FLOATZ] = 98; }
+        }
+    }
+    if (g_h24Ui3d) { static const GfxUI3DBackend *ub = &g_h24UB; RB_SetUI3DSamplerAndConstants(gfxCmdBufContext.source, ub); }   // la tele del frontend muestra el menu (textura del frame anterior)
+    {   // menu de PC (mapa frontend): las pantallas 3D con video bink (mc/mtl_bink_4x4, Start3DCinematic) leen cinematicY/Cr/Cb/A; sin decodificador de
+        // video (binkw32 no se usa) se dejan en negro/opaco para que el material sea valido y la tele salga apagada.
+        GfxCmdBufSourceState *s = gfxCmdBufContext.source;
+        static const int kCin[4] = { TEXTURE_SRC_CODE_CINEMATIC_Y, TEXTURE_SRC_CODE_CINEMATIC_CR, TEXTURE_SRC_CODE_CINEMATIC_CB, TEXTURE_SRC_CODE_CINEMATIC_A };
+        for (int k = 0; k < 4; ++k) if (!s->input.codeImages[kCin[k]]) {
+            s->input.codeImages[kCin[k]] = k == 3 ? rgp.whiteImage : rgp.blackImage;
+            if (!s->input.codeImageSamplerStates[kCin[k]]) s->input.codeImageSamplerStates[kCin[k]] = 98;
         }
     }
     R_SetRenderTargetSize(gfxCmdBufContext.source, R_RENDERTARGET_FRAME_BUFFER);
@@ -646,6 +761,12 @@ bool H4_Setup(int W, int H)
     if (g_worldDraw->vertexStream2DataSize) { R_VertexStream2_Init(g_worldDraw->vertexStream2DataSize); fprintf(stderr, "[H4] flujo 2 de vertices del mundo: %u bytes\n", g_worldDraw->vertexStream2DataSize); }
     for (unsigned i = 0; i < g_worldDraw->reflectionProbeCount; ++i)
         g_worldDraw->reflectionProbeTextures[i].basemap = g_worldDraw->reflectionProbes[i].reflectionImage->texture.basemap;
+    if (getenv("H4_PROBEDIAG")) for (unsigned i = 0; i < g_worldDraw->reflectionProbeCount && i < 12; ++i) {   // diagnostico: niveles de mip de las sondas
+        GfxImage *im = g_worldDraw->reflectionProbes[i].reflectionImage; if (!im || !im->texture.cubemap) continue;
+        struct TCubeV : IDirect3DCubeTexture9 { void *g; int id; UINT e, levels; D3DFORMAT fmt; };
+        fprintf(stderr, "[H4PD] sonda %u '%s' %ux%u mapType %u noPicmip %u niveles de mip del cubo %u (esperados %u)\n", i, im->name.get() ? im->name.get() : "?", im->width, im->height, im->mapType, im->noPicmip,
+            static_cast<TCubeV *>(im->texture.cubemap.get())->levels, (unsigned)(im->width > 1 ? 1 + (unsigned)floorf(log2f((float)im->width)) : 1));
+    }
     if (const char *e = getenv("H15_PROBE")) for (unsigned i = 0, k = (unsigned)atoi(e); i < g_worldDraw->reflectionProbeCount && k < g_worldDraw->reflectionProbeCount; ++i)   // OLA 15B (diagnostico): todas las sondas = la k
         g_worldDraw->reflectionProbeTextures[i].basemap = g_worldDraw->reflectionProbes[k].reflectionImage->texture.basemap;
     if (getenv("H15_PROBEFILL")) for (unsigned i = 0; i < g_worldDraw->reflectionProbeCount; ++i) {   // OLA 15B (diagnostico): cada cara de cada sonda de un color (+X rojo -X verde +Y azul -Y amarillo +Z blanco -Z negro)
@@ -737,8 +858,15 @@ void H4_Frame()
         // nuevo; H4 dibuja el mundo con su propio orden (RenderFrame) y la lista 2D no usa ese orden, asi que no hace falta aqui.
         rgp.needSortMaterials = 0;
         R_BeginFrame(); R_BeginSharedCmdList(); R_AddCmdProjectionSet2D();
+        if (g_h24Ui3d) R_UI3D_PerframeInit();   // pila y contadores de ventanas UI3D a cero antes de grabar la lista
         g_h4Draw2D(g_W, g_H);
-        R_EndFrame(); R_IssueRenderCommands(3u);
+        R_EndFrame();
+        if (g_h24Ui3d) {   // lista ya cerrada: los comandos marcados ui3d se ejecutan SOLO aqui, a la textura UI3D (RB_ExecuteRenderCommandsLoop los salta en el pase normal)
+            R_UI3D_SetupBackendData(&g_h24UB);
+            static GfxCmdBufInput in; memcpy(&in, &gfxCmdBufContext.source->input, sizeof in);
+            RB_UI3D_RenderToTexture(frontEndDataOut->cmds, &g_h24UB, &in);
+        }
+        R_IssueRenderCommands(3u);
         return;
     }
     dx.device->Present(0, 0, 0, 0);
@@ -767,6 +895,35 @@ static void Shot(const char *tag)
 #endif
 }
 void H4_Shot(const char *tag) { Shot(tag); }
+// DETECTOR DE DESTELLOS (H5_FLASHWATCH=1; lo llama h5_play.cpp tras cada H4_Frame). Lee el backbuffer en cada frame, mide brillo medio y % de pixeles casi blancos
+// sobre una malla 1/8; si el brillo salta > H5_FLASH_DLUM (45) frente al frame anterior o el blanco pasa de H5_FLASH_WHITE (35 %), guarda ese frame y los
+// 2 anteriores (anillo en memoria) y los 2 siguientes como P4_OUT_flash<N>_<k>.png y escribe "[FLASH] ..." con tiempo, camara y brillos. Maximo 16 sucesos.
+void H4_FlashWatch(int levelTime)
+{
+#ifdef H4_G9
+    static const char *en = getenv("H5_FLASHWATCH"); if (!en || !*en || *en == '0') return;
+    static const float dl = getenv("H5_FLASH_DLUM") ? (float)atof(getenv("H5_FLASH_DLUM")) : 45.0f, wh = getenv("H5_FLASH_WHITE") ? (float)atof(getenv("H5_FLASH_WHITE")) : 35.0f;
+    struct Fr { std::vector<uint8_t> px; int w = 0, h = 0, t = 0; float lum = 0, white = 0; };
+    static Fr ring[3]; static int n = 0, ev = 0, after = 0, evId = 0; static float prevLum = -1;
+    if (!g9::Active()) return;
+    Fr &f = ring[n % 3]; if (!g9::ReadbackRGBA(f.px, &f.w, &f.h)) return;
+    f.t = levelTime; double s = 0; int cnt = 0, wc = 0;
+    for (int y = 0; y < f.h; y += 8) for (int x = 0; x < f.w; x += 8) { const uint8_t *p = &f.px[((size_t)y * f.w + x) * 4]; const int l = (p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8; s += l; ++cnt; if (p[0] > 245 && p[1] > 245 && p[2] > 245) ++wc; }
+    f.lum = cnt ? (float)(s / cnt) : 0; f.white = cnt ? 100.0f * wc / cnt : 0;
+    const char *o = getenv("P4_OUT"); std::string base = o ? o : "flash.png"; const size_t dot = base.rfind('.'); if (dot != std::string::npos) base.resize(dot);
+    auto save = [&](const Fr &fr, int k) { if (fr.px.empty()) return; char b[64]; snprintf(b, sizeof b, "_flash%02d_%d.png", evId, k); g9::WritePNG((base + b).c_str(), fr.px.data(), fr.w, fr.h); };
+    if (after > 0) { save(f, 3 - after + 2); --after; }   // 2 frames posteriores: k=3,4
+    else if (ev < 16 && prevLum >= 0 && (fabsf(f.lum - prevLum) > dl || f.white > wh)) {
+        ++ev; evId = ev; float co[3], ca[3]; H4_GetCam(co, ca);
+        fprintf(stderr, "[FLASH] #%d t=%d lum=%.0f (antes %.0f, antes-2 %.0f) blanco=%.0f%% cam (%.0f,%.0f,%.0f) ang (%.1f,%.1f) -> %s_flash%02d_*.png\n", ev, levelTime, f.lum, prevLum,
+                ring[(n + 1) % 3].lum, f.white, co[0], co[1], co[2], ca[0], ca[1], base.c_str(), ev);
+        save(ring[(n + 1) % 3], 0); save(ring[(n + 2) % 3], 1); save(f, 2); after = 2;
+    }
+    prevLum = f.lum; ++n;
+#else
+    (void)levelTime;
+#endif
+}
 // Harness: recorrido automatico (giro de 360 grados en el sitio + paseo hacia delante) de H4_FRAMES frames; capturas y tiempo medio
 int H4_Run(int W, int H)
 {

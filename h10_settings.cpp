@@ -225,6 +225,15 @@ bool H10_Open(const char *menu)
     if (!s_dc) return false;
     PlaceScope ps; s_dc->realTime = (int)Sys_Milliseconds(); s_dc->frameTime = 16;
     Menus_CloseAll(0, s_dc);
+    // Menu de PC sobre el mapa frontend (H5_MAP=frontend): el original dibuja el .menu SOBRE la escena 3D del secuestro; su fondo
+    // (menu_background*, imagen opaca de pantalla completa que el original usa al cargar) taparia el mundo: se quita de la ventana y de los items.
+    if (!strncmp(menu, "main", 4) && getenv("H5_MAP") && !strcmp(getenv("H5_MAP"), "frontend")) {
+        if (menuDef_t *m = Menus_FindByName(s_dc, menu)) {
+            auto isBg = [](Material *t) { return t && t->info.name && strstr(t->info.name.get(), "menu_background"); };
+            if (isBg(m->window.background.get())) m->window.background = nullptr;
+            for (int i = 0; i < m->itemCount; ++i) if (isBg(m->items[i]->window.background.get())) m->items[i]->window.background = nullptr;
+        }
+    }
     int ok = Menus_OpenByName(0, s_dc, menu);
     fprintf(stderr, "[H10] abre '%s': %d (abiertos %d)\n", menu, ok, s_dc->openMenuCount);
     s_open = s_dc->openMenuCount > 0; g_h5pPause = s_open;

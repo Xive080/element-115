@@ -166,7 +166,9 @@ extern "C" void H10_MacInputInstall(H10Ev ev)
     if (s_manual) {
         g_h5pInputProvider = MacPlayInput;   // antes de que H5P_Run elija el paso de tiempo real (se llama desde H10_Install)
         const char *map = getenv("H5_MAP");
-        for (NSWindow *w in [NSApp windows]) [w setTitle:[NSString stringWithFormat:@"BO1 Zombies%s%s", map && *map ? " - " : "", map ? map : ""]];
+        // Nombre publico: Element 115. En el menu (H21_MENU) solo el nombre; en partida, nombre + mapa
+        map = nullptr;   // siempre solo el nombre
+        for (NSWindow *w in [NSApp windows]) [w setTitle:[NSString stringWithFormat:@"Element 115%s%s", map && *map ? " - " : "", map ? map : ""]];
         s_closeObs = [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowWillCloseNotification object:nil queue:nil usingBlock:^(NSNotification *) { Quit("ventana cerrada"); }];
         fprintf(stderr, "[H10] juego a mano: teclado y raton de la ventana (sensibilidad %.3f grados/punto)\n", getenv("H10_SENS") ? atof(getenv("H10_SENS")) : 0.11);
     }

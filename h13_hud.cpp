@@ -124,8 +124,11 @@ bool __cdecl CL_LocalClient_IsCUIFlagSet(int localClientNum, int flag) { return 
 // el original devuelve &g_ui3d_windows[i].scrPlace y en MP la ventana 0 es copia de scrPlaceFull (R_UI3D_CheckRenderTarget).
 // Sin destino UI3D en el harness, cada ventana es la pantalla entera; nunca nulo (antes era stub a 0 y Menu_Paint caia).
 static ScreenPlacement s_ui3dPlace[6];
+extern bool g_h24Ui3d;
+ScreenPlacement *__cdecl R_UI3D_ScrPlaceFromTextureWindow_Real(unsigned int windowIndex);
 ScreenPlacement *__cdecl R_UI3D_ScrPlaceFromTextureWindow(unsigned int windowIndex)
 {
+    if (g_h24Ui3d) return R_UI3D_ScrPlaceFromTextureWindow_Real(windowIndex);   // menu de PC sobre frontend: ventana UI3D real
     if (windowIndex >= 6) windowIndex = 0;
     ScrPlace_SetupUI3DForFullscreen(&s_ui3dPlace[windowIndex], &scrPlaceFull);
     return &s_ui3dPlace[windowIndex];
